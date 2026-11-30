@@ -646,4 +646,61 @@
     }
     return ret;
   };
+
+  // Watch late Odoo OWL boot after hard reload (Ctrl+F5)
+  function watchLateOdooBoot() {
+    if (detectOdooFlag() || looksLikeOdooErrorPage()) return;
+    let observer = null;
+    let stopTimer = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      if (stopTimer) {
+        clearTimeout(stopTimer);
+        stopTimer = null;
+      }
+      window.removeEventListener("load", checkBoot);
+    };
+
+    const checkBoot = async () => {
+      if (settled) return;
+      if (detectOdooFlag()) {
+        settled = true;
+        cleanup();
+        await ensureSessionAndVersion();
+        window.dispatchEvent(new CustomEvent(CTX_EVENT, { detail: buildContextSync() }));
+      } else if (looksLikeOdooErrorPage()) {
+        settled = true;
+        cleanup();
+        const recCtx = await probeRecoveryContext(false);
+        if (recCtx?.isOdoo) {
+          window.dispatchEvent(new CustomEvent(CTX_EVENT, { detail: recCtx }));
+        }
+      }
+    };
+
+    window.addEventListener("load", checkBoot);
+    const target = document.documentElement || document.body;
+    if (typeof MutationObserver !== "undefined" && target) {
+      observer = new MutationObserver(() => {
+        checkBoot();
+      });
+      observer.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    }
+    stopTimer = setTimeout(() => {
+      settled = true;
+      cleanup();
+    }, 20000);
+  }
+
+  watchLateOdooBoot();
 })();

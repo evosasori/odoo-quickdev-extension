@@ -338,6 +338,7 @@
     openPopover: null, // null | 'debug' | 'macros'
     copiedFlash: false,
     editingCtx: false,
+    showRpcPreview: false,
     theme: "dark", // 'dark' | 'light'
     panelMode: "dock", // 'dock' | 'float'
     panelWidth: 440,
@@ -359,6 +360,7 @@
     },
     overrideModel: "",
     overrideIds: null,
+    targetStack: [],
     favorites: [],
     history: [],
     status: null,
@@ -373,6 +375,21 @@
       dtLocalRaw: "",
       m2oSearch: "",
       m2oOptions: [],
+      x2mLoading: false,
+      x2mItems: [],
+      x2mDraftIds: [],
+      x2mDeletedIds: [],
+      x2mSearch: "",
+      x2mOptions: [],
+      x2mRawMode: false,
+      o2mCreateOpen: false,
+      o2mCreateLoading: false,
+      o2mCreateFields: [],
+      o2mCreateVals: {},
+      o2mCreateDtRaw: {},
+      o2mCreateSearch: "",
+      o2mCreateM2o: {},
+      o2mQueuedCreates: [],
       queue: [],
       busy: false,
     },
@@ -429,8 +446,47 @@
   let fabEl = null;
   let panelEl = null;
   let m2oTimer = null;
+  let x2mTimer = null;
+  let o2mM2oTimer = null;
   let modelSearchTimer = null;
   let copiedTimer = null;
+
+  function buildOne2ManyDeleteCommands(deletedIds) {
+    if (!Array.isArray(deletedIds) || !deletedIds.length) return undefined;
+    return deletedIds.map((id) => [2, Number(id), 0]);
+  }
+
+  function buildOne2ManyCommands(deletedIds, queuedCreates, currentCreateVals) {
+    const cmds = [];
+    if (Array.isArray(deletedIds)) {
+      for (const id of deletedIds) {
+        const n = Number(id);
+        if (Number.isInteger(n) && n > 0) cmds.push([2, n, 0]);
+      }
+    }
+    if (Array.isArray(queuedCreates)) {
+      for (const vals of queuedCreates) {
+        if (vals && typeof vals === "object" && Object.keys(vals).length > 0) {
+          cmds.push([0, 0, { ...vals }]);
+        }
+      }
+    }
+    if (currentCreateVals && typeof currentCreateVals === "object") {
+      const clean = {};
+      for (const [k, v] of Object.entries(currentCreateVals)) {
+        if (v !== undefined) clean[k] = v;
+      }
+      if (Object.keys(clean).length > 0) {
+        cmds.push([0, 0, clean]);
+      }
+    }
+    return cmds.length ? cmds : undefined;
+  }
+
+  function buildMany2ManyReplaceCommand(draftIds) {
+    const clean = Array.isArray(draftIds) ? draftIds.map(Number).filter((n) => n > 0) : [];
+    return clean.length ? [[6, 0, clean]] : [[5, 0, 0]];
+  }
 
   function getTargetModel() {
     return (state.overrideModel || state.ctx.model || "").trim();
@@ -531,20 +587,22 @@
     syncDockPush();
   }
 
-  async function loadFields(model, force = false) {
+  async function loadFields(model, force = false, silent = false) {
     if (!model) return null;
     if (!force && fieldsCache.has(model)) return fieldsCache.get(model);
-    state.write.loadingFields = true;
-    renderWriteBody();
+    if (!silent) {
+      state.write.loadingFields = true;
+      renderWriteBody();
+    }
     const res = await sendBridge("CALL_KW", {
       model,
       method: "fields_get",
       args: [],
       kwargs: {
-        attributes: ["string", "type", "selection", "relation", "readonly", "required", "store"],
+        attributes: ["string", "type", "selection", "relation", "relation_field", "readonly", "required", "store"],
       },
     });
-    state.write.loadingFields = false;
+    if (!silent) state.write.loadingFields = false;
     if (res?.ok && res.result && typeof res.result === "object") {
       fieldsCache.set(model, res.result);
       return res.result;
@@ -1208,6 +1266,17 @@
       if (!btn) return;
       switchTab(btn.dataset.tab);
     });
+
+    rootEl.addEventListener("click", (e) => {
+      const rpcBtn = e.target.closest("[data-toggle-rpc]");
+      if (!rpcBtn) return;
+      state.showRpcPreview = !state.showRpcPreview;
+      shadow.querySelectorAll("[data-toggle-rpc]").forEach((el) => {
+        el.textContent = state.showRpcPreview ? "Hide RPC" : "RPC";
+      });
+      if (state.activeTab === "write") renderWriteStickyFooter();
+      else if (state.activeTab === "method") renderMethodFooter();
+    });
   }
 
   async function togglePanel(forceState, opts = {}) {
@@ -1308,8 +1377,7 @@
         ${ICONS.refresh}
       </button>
       <span class="qd-header-divider"></span>
-      <button id="qd-btn-min" class="qd-hdr-btn" title="Minimize ke Pill (Esc)" aria-label="Minimize ke Pill">${ICONS.minimize}</button>
-      <button id="qd-btn-close" class="qd-hdr-btn danger" title="Tutup Panel" aria-label="Tutup Panel">${ICONS.close}</button>
+      <button id="qd-btn-close" class="qd-hdr-btn" title="Minimize ke Pill (Esc)" aria-label="Minimize ke Pill">${ICONS.close}</button>
     `;
 
     actions.querySelector("#qd-theme-toggle").addEventListener("click", async () => {
@@ -1342,12 +1410,8 @@
       setStatus("ok", "Konteks diperbarui.");
     });
 
-    actions.querySelector("#qd-btn-min").addEventListener("click", () => {
-      togglePanel(false, { hideFab: false });
-    });
-
     actions.querySelector("#qd-btn-close").addEventListener("click", () => {
-      togglePanel(false, { hideFab: true });
+      togglePanel(false, { hideFab: false });
     });
   }
 
@@ -1440,6 +1504,20 @@
       `;
     }
 
+    const parent = state.targetStack.length
+      ? state.targetStack[state.targetStack.length - 1]
+      : null;
+    const breadcrumbHtml = parent
+      ? `
+        <div class="qd-breadcrumb-bar">
+          <button id="qd-ctx-back-btn" class="qd-btn qd-btn-sm" title="Kembali ke parent record">
+            <- Back to ${escapeHtml(parent.model)} ${parent.ids.length === 1 ? `#${parent.ids[0]}` : `(${parent.ids.length})`}
+          </button>
+          <span class="qd-mono" style="font-size:11px;color:var(--qd-text-muted)">via ${escapeHtml(parent.field)}</span>
+        </div>
+      `
+      : "";
+
     strip.innerHTML = `
       <div class="qd-ctx-line">
         <button id="qd-ctx-copy-btn" class="qd-ctx-copy" title="Klik untuk copy: ${escapeHtml(copyText)}">
@@ -1452,8 +1530,11 @@
           ${isOv ? "Target: Custom" : "Target"}
         </button>
       </div>
+      ${breadcrumbHtml}
       ${editorHtml}
     `;
+
+    strip.querySelector("#qd-ctx-back-btn")?.addEventListener("click", popTargetStack);
 
     strip.querySelector("#qd-ctx-copy-btn").addEventListener("click", () => {
       navigator.clipboard?.writeText(copyText);
@@ -1500,6 +1581,7 @@
       strip.querySelector("#qd-edit-ctx-reset").addEventListener("click", async () => {
         state.overrideModel = "";
         state.overrideIds = null;
+        state.targetStack = [];
         state.editingCtx = false;
         renderContextStrip();
         renderFabLabel();
@@ -1543,12 +1625,16 @@
     box.querySelector("#qd-status-close")?.addEventListener("click", () => setStatus(null, ""));
   }
 
-  function shortcutLegendHtml(extra = "") {
+  function shortcutLegendHtml(extra = "", withRpcToggle = false) {
+    const rpcBtn = withRpcToggle
+      ? `<button type="button" class="qd-btn qd-btn-sm qd-btn-ghost" data-toggle-rpc="1" style="margin-left:auto;min-height:20px;padding:1px 6px;font-size:11px">${state.showRpcPreview ? "Hide RPC" : "RPC"}</button>`
+      : "";
     return `
       <div class="qd-shortcut-bar">
         <span class="qd-shortcut-item"><kbd class="qd-kbd">/</kbd> Search</span>
         ${extra}
         <span class="qd-shortcut-item"><kbd class="qd-kbd">Esc</kbd> Minimize</span>
+        ${rpcBtn}
       </div>
     `;
   }
@@ -1578,6 +1664,77 @@
   }
 
   // ==================== TAB 1: WRITE ====================
+  async function drillDownToRelated(relModel, targetIds) {
+    const cleanIds = (targetIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (!relModel || !cleanIds.length) return;
+    state.targetStack.push({
+      model: getTargetModel(),
+      ids: getTargetIds(),
+      prevOverrideModel: state.overrideModel,
+      prevOverrideIds: state.overrideIds,
+      field: state.write.selectedField || "",
+    });
+    state.overrideModel = relModel === state.ctx.model ? "" : relModel;
+    state.overrideIds = cleanIds;
+    state.write.selectedField = "";
+    state.write.pendingValue = undefined;
+    state.write.fieldQuery = "";
+    renderContextStrip();
+    renderFabLabel();
+    await loadFields(relModel);
+    await switchTab("write");
+    setStatus("ok", `Mengedit ${relModel} [${cleanIds.join(", ")}].`);
+  }
+
+  async function popTargetStack() {
+    if (!state.targetStack.length) return;
+    const prev = state.targetStack.pop();
+    state.overrideModel = prev.prevOverrideModel;
+    state.overrideIds = prev.prevOverrideIds;
+    state.write.selectedField = "";
+    state.write.pendingValue = undefined;
+    state.write.fieldQuery = "";
+    renderContextStrip();
+    renderFabLabel();
+    const tm = getTargetModel();
+    if (tm) await loadFields(tm);
+    renderTabBody();
+    setStatus("ok", `Kembali ke ${prev.model || getTargetModel()}.`);
+  }
+
+  async function loadX2ManyRelated(fmeta, rawVal, expectedFieldName) {
+    if (!fmeta || !["one2many", "many2many"].includes(fmeta.type)) return;
+    const ids = Array.isArray(rawVal)
+      ? rawVal.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+    state.write.x2mDraftIds = [...ids];
+    state.write.x2mDeletedIds = [];
+    state.write.x2mItems = ids.map((id) => ({ id, display_name: `#${id}` }));
+    if (!ids.length || !fmeta.relation) {
+      state.write.x2mLoading = false;
+      renderWriteEditorCard();
+      return;
+    }
+
+    state.write.x2mLoading = true;
+    renderWriteEditorCard();
+    const res = await sendBridge("CALL_KW", {
+      model: fmeta.relation,
+      method: "read",
+      args: [ids.slice(0, 50), ["id", "display_name"]],
+    });
+    if (state.write.selectedField !== expectedFieldName) return;
+    state.write.x2mLoading = false;
+    if (res?.ok && Array.isArray(res.result)) {
+      const map = new Map(res.result.map((r) => [Number(r.id), r.display_name || `#${r.id}`]));
+      state.write.x2mItems = ids.map((id) => ({
+        id,
+        display_name: map.get(id) || `#${id}`,
+      }));
+    }
+    renderWriteEditorCard();
+  }
+
   async function loadCurrentFieldValue(model, resId, fieldName) {
     state.write.currentValueLoaded = false;
     state.write.currentValue = null;
@@ -1587,10 +1744,16 @@
       method: "read",
       args: [[resId], [fieldName]],
     });
+    if (state.write.selectedField !== fieldName) return;
     if (res?.ok && Array.isArray(res.result) && res.result[0]) {
-      state.write.currentValue = res.result[0][fieldName];
+      const val = res.result[0][fieldName];
+      state.write.currentValue = val;
       state.write.currentValueLoaded = true;
       renderWriteEditorCard();
+      const fmeta = fieldsCache.get(model)?.[fieldName];
+      if (fmeta && ["one2many", "many2many"].includes(fmeta.type)) {
+        await loadX2ManyRelated(fmeta, val, fieldName);
+      }
     }
   }
 
@@ -1633,7 +1796,7 @@
         <div class="qd-sticky-footer">
           <div id="qd-sticky-status" class="${state.status ? "" : "qd-hidden"}"></div>
           <div id="qd-write-footer-slot"></div>
-          ${shortcutLegendHtml(`<span class="qd-shortcut-item"><kbd class="qd-kbd">Ctrl+Enter</kbd> Execute</span>`)}
+          ${shortcutLegendHtml(`<span class="qd-shortcut-item"><kbd class="qd-kbd">Ctrl+Enter</kbd> Execute</span>`, true)}
         </div>
       </div>
     `;
@@ -1732,12 +1895,100 @@
     });
   }
 
+  async function openO2MCreateBuilder(fmeta) {
+    const rel = fmeta?.relation;
+    if (!rel) return;
+    const expectedField = state.write.selectedField;
+    state.write.o2mCreateOpen = true;
+    state.write.o2mCreateLoading = true;
+    state.write.o2mCreateSearch = "";
+    renderWriteEditorCard();
+
+    const childFields = await loadFields(rel, false, true);
+    if (state.write.selectedField !== expectedField) return;
+    state.write.o2mCreateLoading = false;
+
+    if (!childFields) {
+      renderWriteEditorCard();
+      return;
+    }
+
+    if (state.write.o2mCreateFields.length === 0) {
+      const writable = Object.entries(childFields).filter(([name, meta]) => {
+        if (!meta || meta.readonly || name === fmeta.relation_field) return false;
+        if (meta.store === false) return false;
+        if (["one2many", "many2many", "binary"].includes(meta.type)) return false;
+        return true;
+      });
+      const reqNames = writable.filter(([, meta]) => meta.required).map(([name]) => name);
+      let defaults = {};
+      if (reqNames.length) {
+        const dgRes = await sendBridge("CALL_KW", {
+          model: rel,
+          method: "default_get",
+          args: [reqNames],
+          kwargs: {},
+        });
+        if (dgRes?.ok && dgRes.result && typeof dgRes.result === "object") {
+          defaults = dgRes.result;
+        }
+      }
+      if (state.write.selectedField !== expectedField) return;
+
+      const picked = [];
+      const addPick = (name) => {
+        if (name && childFields[name] && !picked.includes(name)) picked.push(name);
+      };
+      // Required fields without defaults first
+      for (const name of reqNames) {
+        if (defaults[name] === undefined) addPick(name);
+      }
+      // Common useful line fields next
+      for (const common of [
+        "name",
+        "product_id",
+        "quantity",
+        "product_uom_qty",
+        "price_unit",
+        "partner_id",
+        "rating",
+        "feedback",
+        "description",
+      ]) {
+        if (picked.length >= 4) break;
+        if (writable.some(([n]) => n === common)) addPick(common);
+      }
+      // Fallback if still empty
+      for (const [name] of writable) {
+        if (picked.length >= 3) break;
+        addPick(name);
+      }
+      state.write.o2mCreateFields = picked;
+    }
+    renderWriteEditorCard();
+  }
+
   async function selectWriteField(fieldName) {
     state.write.selectedField = fieldName;
     state.write.pendingValue = undefined;
     state.write.dtLocalRaw = "";
     state.write.m2oSearch = "";
     state.write.m2oOptions = [];
+    state.write.x2mLoading = false;
+    state.write.x2mItems = [];
+    state.write.x2mDraftIds = [];
+    state.write.x2mDeletedIds = [];
+    state.write.x2mSearch = "";
+    state.write.x2mOptions = [];
+    state.write.x2mRawMode = false;
+    state.write.o2mCreateOpen = false;
+    state.write.o2mCreateLoading = false;
+    state.write.o2mCreateFields = [];
+    state.write.o2mCreateVals = {};
+    state.write.o2mCreateDtRaw = {};
+    state.write.o2mCreateSearch = "";
+    state.write.o2mCreateM2o = {};
+    state.write.o2mQueuedCreates = [];
     renderWriteRecommendations();
     renderWriteFieldList();
     renderWriteEditorCard();
@@ -1860,12 +2111,16 @@
     const hasPayload = Object.keys(payload).length > 0;
     const previewStr = `${model}.write(${JSON.stringify(ids)}, ${JSON.stringify(payload)})`;
 
-    footerSlot.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:7px">
-        <div class="qd-preview">
+    const previewHtml = state.showRpcPreview
+      ? `<div class="qd-preview">
           <code id="qd-write-preview-code" title="${escapeHtml(previewStr)}">${escapeHtml(previewStr)}</code>
           <button id="qd-copy-write-preview" class="qd-btn qd-btn-sm qd-btn-ghost" title="Copy preview">Copy</button>
-        </div>
+        </div>`
+      : "";
+
+    footerSlot.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:7px">
+        ${previewHtml}
         <div class="qd-row">
           <button id="qd-write-exec" class="qd-btn qd-btn-primary" style="flex:1" ${!hasPayload || state.write.busy ? "disabled" : ""}>
             <span>${state.write.busy ? "Saving..." : "Execute Write"}</span>
@@ -1909,12 +2164,20 @@
       state.write.busy = false;
       if (res?.ok) {
         state.write.queue = [];
+        state.write.o2mCreateOpen = false;
+        state.write.o2mCreateVals = {};
+        state.write.o2mCreateDtRaw = {};
+        state.write.o2mCreateM2o = {};
+        state.write.o2mQueuedCreates = [];
+        state.write.x2mDeletedIds = [];
+        state.write.pendingValue = undefined;
         setStatus("ok", `Write berhasil pada ${model} [${targetIds.join(", ")}].`);
         await sendBridge("SOFT_RELOAD");
         await refreshContext();
         if (targetIds.length === 1 && state.write.selectedField) {
           await loadCurrentFieldValue(model, targetIds[0], state.write.selectedField);
         }
+        renderWriteEditorCard();
       } else {
         setStatus("err", res?.error || "Write gagal.", res?.debug);
       }
@@ -2023,13 +2286,230 @@
       }
       case "many2many":
       case "one2many": {
+        const isO2M = fmeta.type === "one2many";
+        const rawMode = state.write.x2mRawMode;
+        const rel = fmeta.relation || "";
+        const draftIds = state.write.x2mDraftIds || [];
+        const deletedSet = new Set(state.write.x2mDeletedIds || []);
+        const items = state.write.x2mItems || [];
+        const createOpen = isO2M && state.write.o2mCreateOpen;
+
+        const topBar = `
+          <div class="qd-row" style="justify-content:space-between;flex-wrap:wrap">
+            <span class="qd-mono" style="font-size:11px;color:var(--qd-text-muted)">${escapeHtml(rel)}</span>
+            <div class="qd-row">
+              ${
+                isO2M && rel && !rawMode
+                  ? `<button class="qd-btn qd-btn-sm ${createOpen ? "qd-btn-primary" : ""}" style="min-height:24px" data-o2m-toggle-create="1">${createOpen ? "Close Create" : "+ Create"}</button>`
+                  : ""
+              }
+              ${
+                draftIds.length > 0 && rel
+                  ? `<button class="qd-btn qd-btn-sm qd-btn-primary" style="min-height:24px" data-x2m-edit-all="1">Edit ${draftIds.length > 1 ? `All (${draftIds.length})` : `#${draftIds[0]}`}</button>`
+                  : ""
+              }
+              <button class="qd-btn qd-btn-sm" style="min-height:24px" data-cmd-tpl="[[5, 0, 0]]">Clear All</button>
+              <button class="qd-btn qd-btn-sm ${rawMode ? "qd-btn-primary" : ""}" style="min-height:24px" data-x2m-raw="1">Raw JSON</button>
+            </div>
+          </div>
+        `;
+
+        if (rawMode) {
+          return `
+            <div style="display:flex;flex-direction:column;gap:6px">
+              ${topBar}
+              <textarea id="qd-json-inp" class="qd-textarea" placeholder="Command JSON, mis: [[6, 0, [1, 2]]]">${val !== undefined ? escapeHtml(JSON.stringify(val)) : ""}</textarea>
+              <div class="qd-wrap">
+                <button class="qd-chip" data-cmd-tpl="[[6, 0, []]]">[6,0,[ids]]</button>
+                <button class="qd-chip" data-cmd-tpl="[[5, 0, 0]]">[5,0,0] Clear</button>
+              </div>
+            </div>
+          `;
+        }
+
+        if (isO2M) {
+          let createBoxHtml = "";
+          if (createOpen) {
+            if (state.write.o2mCreateLoading) {
+              createBoxHtml = `<div class="qd-o2m-create-box"><span style="font-size:12px;color:var(--qd-text-muted)">Memuat schema ${escapeHtml(rel)}...</span></div>`;
+            } else {
+              const childFields = fieldsCache.get(rel) || {};
+              const activeFields = state.write.o2mCreateFields || [];
+              const createVals = state.write.o2mCreateVals || {};
+              const queued = state.write.o2mQueuedCreates || [];
+
+              const queuedHtml = queued.length
+                ? `<div class="qd-wrap">${queued
+                    .map(
+                      (qv, idx) =>
+                        `<span class="qd-chip selected"><span class="qd-mono">New #${idx + 1} (${Object.keys(qv).length} fields)</span><button class="qd-pop-del" style="width:16px;height:16px;color:#fff" data-o2m-qdel="${idx}">x</button></span>`
+                    )
+                    .join("")}</div>`
+                : "";
+
+              const fieldsHtml = activeFields
+                .map((cf) => {
+                  const cm = childFields[cf];
+                  if (!cm) return "";
+                  const cv = createVals[cf];
+                  let ctrlHtml = "";
+                  if (cm.type === "selection") {
+                    const opts = Array.isArray(cm.selection) ? cm.selection : [];
+                    ctrlHtml = `<select class="qd-select qd-mono" data-o2m-sel="${escapeHtml(cf)}">
+                      <option value="">-- pilih ${escapeHtml(cf)} --</option>
+                      ${opts
+                        .map(
+                          ([k, lbl]) =>
+                            `<option value="${escapeHtml(k)}" ${cv !== undefined && String(cv) === String(k) ? "selected" : ""}>${escapeHtml(k)} (${escapeHtml(lbl)})</option>`
+                        )
+                        .join("")}
+                    </select>`;
+                  } else if (cm.type === "boolean") {
+                    ctrlHtml = `<div class="qd-wrap">
+                      <button class="qd-chip ${cv === true ? "selected" : ""}" data-o2m-bool="${escapeHtml(cf)}:true">True</button>
+                      <button class="qd-chip ${cv === false ? "selected" : ""}" data-o2m-bool="${escapeHtml(cf)}:false">False</button>
+                    </div>`;
+                  } else if (cm.type === "many2one") {
+                    const m2oSt = state.write.o2mCreateM2o[cf] || { query: "", options: [] };
+                    const optsHtml = m2oSt.options?.length
+                      ? `<div class="qd-dropdown">${m2oSt.options
+                          .map(
+                            ([id, name]) =>
+                              `<button class="qd-field-row" data-o2m-m2o-pick="${escapeHtml(cf)}:${id}" data-o2m-m2o-name="${escapeHtml(name)}"><span class="qd-mono">[${id}]</span><span style="flex:1;margin-left:6px">${escapeHtml(name)}</span></button>`
+                          )
+                          .join("")}</div>`
+                      : "";
+                    ctrlHtml = `
+                      <input class="qd-input" data-o2m-m2o="${escapeHtml(cf)}" placeholder="Cari ${escapeHtml(cm.relation || "record")} atau ketik ID..." value="${escapeHtml(m2oSt.query || "")}" />
+                      ${typeof cv === "number" ? `<div style="font-size:11px;color:var(--qd-text-accent)">Selected ID: #${cv}</div>` : ""}
+                      ${optsHtml}
+                    `;
+                  } else if (["integer", "float", "monetary"].includes(cm.type)) {
+                    const step = cm.type === "integer" ? "1" : "any";
+                    ctrlHtml = `<input type="number" step="${step}" class="qd-input qd-mono" data-o2m-num="${escapeHtml(cf)}" data-o2m-ntype="${cm.type}" placeholder="0" value="${cv !== undefined && cv !== false ? escapeHtml(cv) : ""}" />`;
+                  } else if (cm.type === "date") {
+                    ctrlHtml = `<input type="date" class="qd-input qd-mono" data-o2m-date="${escapeHtml(cf)}" value="${typeof cv === "string" ? escapeHtml(cv) : ""}" />`;
+                  } else if (cm.type === "datetime") {
+                    const rawDt = state.write.o2mCreateDtRaw[cf] || "";
+                    ctrlHtml = `<input type="datetime-local" class="qd-input qd-mono" data-o2m-dt="${escapeHtml(cf)}" value="${escapeHtml(rawDt)}" />`;
+                  } else {
+                    ctrlHtml = `<input class="qd-input" data-o2m-txt="${escapeHtml(cf)}" placeholder="${escapeHtml(cm.string || cf)}..." value="${typeof cv === "string" ? escapeHtml(cv) : ""}" />`;
+                  }
+
+                  return `
+                    <div class="qd-o2m-create-field">
+                      <div class="qd-o2m-create-head">
+                        <div class="qd-row">
+                          <span class="qd-mono" style="font-weight:600;color:var(--qd-text)">${escapeHtml(cf)}</span>
+                          <span class="qd-type-badge">${escapeHtml(cm.type)}</span>
+                          ${cm.required ? `<span class="qd-type-badge">req</span>` : ""}
+                        </div>
+                        <button class="qd-pop-del" data-o2m-rm-field="${escapeHtml(cf)}" title="Hapus field ini">x</button>
+                      </div>
+                      ${ctrlHtml}
+                    </div>
+                  `;
+                })
+                .join("");
+
+              const addQuery = (state.write.o2mCreateSearch || "").trim().toLowerCase();
+              const addable = Object.entries(childFields)
+                .filter(([name, meta]) => {
+                  if (!meta || meta.readonly || name === fmeta.relation_field) return false;
+                  if (meta.store === false || ["one2many", "many2many", "binary"].includes(meta.type)) return false;
+                  if (activeFields.includes(name)) return false;
+                  if (!addQuery) return false;
+                  return name.toLowerCase().includes(addQuery) || (meta.string || "").toLowerCase().includes(addQuery);
+                })
+                .slice(0, 12);
+              const addDropdown = addable.length
+                ? `<div class="qd-dropdown">${addable
+                    .map(
+                      ([name, meta]) =>
+                        `<button class="qd-field-row" data-o2m-add-field="${escapeHtml(name)}"><span class="qd-mono">${escapeHtml(name)}</span><span class="qd-type-badge">${escapeHtml(meta.type)}</span></button>`
+                    )
+                    .join("")}</div>`
+                : "";
+
+              const hasCurVals = Object.values(createVals).some((v) => v !== undefined);
+              createBoxHtml = `
+                <div class="qd-o2m-create-box">
+                  <div class="qd-row" style="justify-content:space-between">
+                    <span class="qd-section-label"><span>New ${escapeHtml(rel)}</span></span>
+                    ${hasCurVals ? `<button class="qd-btn qd-btn-sm" style="min-height:24px" data-o2m-queue-line="1">+ Queue Line</button>` : ""}
+                  </div>
+                  ${queuedHtml}
+                  <div class="qd-o2m-create-list">${fieldsHtml || `<div style="font-size:12px;color:var(--qd-text-muted)">Tambahkan field line di bawah.</div>`}</div>
+                  <input id="qd-o2m-add-field-inp" class="qd-input" placeholder="+ Tambah field ${escapeHtml(rel)} (mis: product_id, quantity)..." value="${escapeHtml(state.write.o2mCreateSearch)}" />
+                  ${addDropdown}
+                </div>
+              `;
+            }
+          }
+
+          let listHtml = "";
+          if (state.write.x2mLoading) {
+            listHtml = `<div style="font-size:12px;color:var(--qd-text-muted);padding:6px 0">Memuat line ${escapeHtml(rel)}...</div>`;
+          } else if (!items.length && !createOpen) {
+            listHtml = `
+              <div class="qd-row" style="justify-content:space-between;padding:4px 0">
+                <span style="font-size:12px;color:var(--qd-text-muted)">Belum ada line pada record ini.</span>
+                ${rel ? `<button class="qd-btn qd-btn-sm qd-btn-primary" style="min-height:26px" data-o2m-toggle-create="1">+ Create Line</button>` : ""}
+              </div>
+            `;
+          } else if (items.length) {
+            listHtml = `<div class="qd-x2m-list">${items
+              .map((item) => {
+                const isDel = deletedSet.has(item.id);
+                return `
+                  <div class="qd-x2m-row ${isDel ? "marked-del" : ""}">
+                    <div class="qd-x2m-title">
+                      <span class="qd-mono" style="color:var(--qd-text-accent);font-weight:600">#${item.id}</span>
+                      <span class="qd-x2m-name" title="${escapeHtml(item.display_name)}">${escapeHtml(item.display_name)}</span>
+                    </div>
+                    <div class="qd-row" style="gap:4px">
+                      <button class="qd-btn qd-btn-sm" data-x2m-edit="${item.id}" title="Edit field pada line #${item.id}">Edit</button>
+                      <button class="qd-btn qd-btn-sm ${isDel ? "" : "qd-btn-danger"}" data-x2m-del="${item.id}">${isDel ? "Undo" : "Remove"}</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}</div>`;
+          }
+          return `<div style="display:flex;flex-direction:column;gap:6px">${topBar}${createBoxHtml}${listHtml}</div>`;
+        }
+
+        // many2many visual chips + live name_search
+        const itemMap = new Map(items.map((it) => [Number(it.id), it.display_name]));
+        const chipsHtml = draftIds.length
+          ? `<div class="qd-wrap">${draftIds
+              .map((id) => {
+                const label = itemMap.get(Number(id)) || `#${id}`;
+                return `
+                  <span class="qd-chip">
+                    <span data-x2m-edit="${id}" style="cursor:pointer" title="Klik untuk edit #${id}">#${id} ${escapeHtml(label)}</span>
+                    <button class="qd-pop-del" style="width:16px;height:16px" data-m2m-rem="${id}" title="Hapus dari daftar">x</button>
+                  </span>
+                `;
+              })
+              .join("")}</div>`
+          : `<div style="font-size:12px;color:var(--qd-text-muted)">Belum ada relasi dipilih.</div>`;
+
+        const optHtml = state.write.x2mOptions.length
+          ? `<div class="qd-dropdown">${state.write.x2mOptions
+              .map(
+                ([id, name]) =>
+                  `<button class="qd-field-row" data-m2m-add="${id}" data-m2m-name="${escapeHtml(name)}"><span class="qd-mono">[${id}]</span><span style="flex:1;margin-left:6px">${escapeHtml(name)}</span></button>`
+              )
+              .join("")}</div>`
+          : "";
+
         return `
           <div style="display:flex;flex-direction:column;gap:6px">
-            <textarea id="qd-json-inp" class="qd-textarea" placeholder="Command JSON, mis: [[6, 0, [1, 2]]]">${val !== undefined ? escapeHtml(JSON.stringify(val)) : ""}</textarea>
-            <div class="qd-wrap">
-              <button class="qd-chip" data-cmd-tpl="[[6, 0, []]]">[6,0,[ids]]</button>
-              <button class="qd-chip" data-cmd-tpl="[[5, 0, 0]]">[5,0,0] Clear</button>
-            </div>
+            ${topBar}
+            ${chipsHtml}
+            <input id="qd-x2m-search" class="qd-input" placeholder="Cari & tambah ${escapeHtml(rel)}..." value="${escapeHtml(state.write.x2mSearch)}" />
+            ${optHtml}
           </div>
         `;
       }
@@ -2170,6 +2650,280 @@
         renderWriteStickyFooter();
       });
     } else if (fmeta.type === "many2many" || fmeta.type === "one2many") {
+      container.querySelector("[data-x2m-raw]")?.addEventListener("click", () => {
+        state.write.x2mRawMode = !state.write.x2mRawMode;
+        renderWriteEditorCard();
+      });
+
+      container.querySelector("[data-x2m-edit-all]")?.addEventListener("click", () => {
+        if (fmeta.relation && state.write.x2mDraftIds.length) {
+          drillDownToRelated(fmeta.relation, state.write.x2mDraftIds);
+        }
+      });
+
+      container.querySelectorAll("[data-x2m-edit]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = Number(btn.dataset.x2mEdit);
+          if (fmeta.relation && id) {
+            drillDownToRelated(fmeta.relation, [id]);
+          }
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-toggle-create]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          if (state.write.o2mCreateOpen) {
+            state.write.o2mCreateOpen = false;
+            renderWriteEditorCard();
+          } else {
+            openO2MCreateBuilder(fmeta);
+          }
+        });
+      });
+
+      const syncO2MPending = (reRenderCard = false) => {
+        state.write.pendingValue = buildOne2ManyCommands(
+          state.write.x2mDeletedIds,
+          state.write.o2mQueuedCreates,
+          state.write.o2mCreateVals
+        );
+        if (reRenderCard) {
+          renderWriteEditorCard();
+          renderWriteStickyFooter();
+        } else {
+          updateWritePreviewOnly();
+        }
+      };
+
+      container.querySelector("[data-o2m-queue-line]")?.addEventListener("click", () => {
+        const clean = {};
+        for (const [k, v] of Object.entries(state.write.o2mCreateVals || {})) {
+          if (v !== undefined) clean[k] = v;
+        }
+        if (Object.keys(clean).length) {
+          state.write.o2mQueuedCreates.push(clean);
+          state.write.o2mCreateVals = {};
+          state.write.o2mCreateDtRaw = {};
+          state.write.o2mCreateM2o = {};
+          syncO2MPending(true);
+        }
+      });
+
+      container.querySelectorAll("[data-o2m-qdel]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.write.o2mQueuedCreates.splice(Number(btn.dataset.o2mQdel), 1);
+          syncO2MPending(true);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-rm-field]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cf = btn.dataset.o2mRmField;
+          state.write.o2mCreateFields = state.write.o2mCreateFields.filter((x) => x !== cf);
+          delete state.write.o2mCreateVals[cf];
+          syncO2MPending(true);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-sel]").forEach((sel) => {
+        sel.addEventListener("change", (e) => {
+          const cf = sel.dataset.o2mSel;
+          const v = e.target.value;
+          if (v === "") delete state.write.o2mCreateVals[cf];
+          else state.write.o2mCreateVals[cf] = v;
+          syncO2MPending(false);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-bool]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [cf, bStr] = btn.dataset.o2mBool.split(":");
+          state.write.o2mCreateVals[cf] = bStr === "true";
+          syncO2MPending(true);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-num]").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+          const cf = inp.dataset.o2mNum;
+          const ntype = inp.dataset.o2mNtype;
+          const raw = e.target.value.trim();
+          if (raw === "") delete state.write.o2mCreateVals[cf];
+          else state.write.o2mCreateVals[cf] = ntype === "integer" ? parseInt(raw, 10) : parseFloat(raw);
+          syncO2MPending(false);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-date]").forEach((inp) => {
+        inp.addEventListener("change", (e) => {
+          const cf = inp.dataset.o2mDate;
+          if (!e.target.value) delete state.write.o2mCreateVals[cf];
+          else state.write.o2mCreateVals[cf] = e.target.value;
+          syncO2MPending(false);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-dt]").forEach((inp) => {
+        inp.addEventListener("change", (e) => {
+          const cf = inp.dataset.o2mDt;
+          state.write.o2mCreateDtRaw[cf] = e.target.value;
+          const utc = localDatetimeToOdooUtc(e.target.value);
+          if (!utc) delete state.write.o2mCreateVals[cf];
+          else state.write.o2mCreateVals[cf] = utc;
+          syncO2MPending(false);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-txt]").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+          const cf = inp.dataset.o2mTxt;
+          if (e.target.value === "") delete state.write.o2mCreateVals[cf];
+          else state.write.o2mCreateVals[cf] = e.target.value;
+          syncO2MPending(false);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-m2o]").forEach((inp) => {
+        inp.addEventListener("input", (e) => {
+          const cf = inp.dataset.o2mM2o;
+          const q = e.target.value;
+          const curSt = state.write.o2mCreateM2o[cf] || { query: "", options: [] };
+          curSt.query = q;
+          state.write.o2mCreateM2o[cf] = curSt;
+          if (/^\d+$/.test(q.trim())) {
+            state.write.o2mCreateVals[cf] = parseInt(q.trim(), 10);
+            syncO2MPending(false);
+          } else if (q.trim() === "") {
+            delete state.write.o2mCreateVals[cf];
+            syncO2MPending(false);
+          }
+          const childRel = fieldsCache.get(fmeta.relation)?.[cf]?.relation;
+          if (!childRel) return;
+          if (o2mM2oTimer) clearTimeout(o2mM2oTimer);
+          o2mM2oTimer = setTimeout(async () => {
+            const res = await sendBridge("CALL_KW", {
+              model: childRel,
+              method: "name_search",
+              args: [],
+              kwargs: { name: q.trim(), args: [], operator: "ilike", limit: 10 },
+            });
+            if (res?.ok && Array.isArray(res.result)) {
+              state.write.o2mCreateM2o[cf] = { query: q, options: res.result };
+              renderWriteEditorCard();
+              const newInp = shadow.querySelector(`[data-o2m-m2o="${CSS.escape(cf)}"]`);
+              if (newInp) {
+                newInp.focus();
+                newInp.setSelectionRange(q.length, q.length);
+              }
+            }
+          }, 220);
+        });
+      });
+
+      container.querySelectorAll("[data-o2m-m2o-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const [cf, idStr] = btn.dataset.o2mM2oPick.split(":");
+          const id = Number(idStr);
+          const name = btn.dataset.o2mM2oName || `#${id}`;
+          state.write.o2mCreateVals[cf] = id;
+          state.write.o2mCreateM2o[cf] = { query: `[${id}] ${name}`, options: [] };
+          syncO2MPending(true);
+        });
+      });
+
+      const addFldInp = container.querySelector("#qd-o2m-add-field-inp");
+      addFldInp?.addEventListener("input", (e) => {
+        const q = e.target.value;
+        state.write.o2mCreateSearch = q;
+        renderWriteEditorCard();
+        const newInp = shadow.getElementById("qd-o2m-add-field-inp");
+        if (newInp) {
+          newInp.focus();
+          newInp.setSelectionRange(q.length, q.length);
+        }
+      });
+
+      container.querySelectorAll("[data-o2m-add-field]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cf = btn.dataset.o2mAddField;
+          if (cf && !state.write.o2mCreateFields.includes(cf)) {
+            state.write.o2mCreateFields = [...state.write.o2mCreateFields, cf];
+          }
+          state.write.o2mCreateSearch = "";
+          renderWriteEditorCard();
+        });
+      });
+
+      container.querySelectorAll("[data-x2m-del]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = Number(btn.dataset.x2mDel);
+          const idx = state.write.x2mDeletedIds.indexOf(id);
+          if (idx >= 0) state.write.x2mDeletedIds.splice(idx, 1);
+          else state.write.x2mDeletedIds.push(id);
+          state.write.pendingValue = buildOne2ManyCommands(
+            state.write.x2mDeletedIds,
+            state.write.o2mQueuedCreates,
+            state.write.o2mCreateVals
+          );
+          renderWriteEditorCard();
+          renderWriteStickyFooter();
+        });
+      });
+
+      container.querySelectorAll("[data-m2m-rem]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const id = Number(btn.dataset.m2mRem);
+          state.write.x2mDraftIds = state.write.x2mDraftIds.filter((x) => Number(x) !== id);
+          state.write.pendingValue = buildMany2ManyReplaceCommand(state.write.x2mDraftIds);
+          renderWriteEditorCard();
+          renderWriteStickyFooter();
+        });
+      });
+
+      const x2mInp = container.querySelector("#qd-x2m-search");
+      x2mInp?.addEventListener("input", (e) => {
+        const q = e.target.value;
+        state.write.x2mSearch = q;
+        if (x2mTimer) clearTimeout(x2mTimer);
+        x2mTimer = setTimeout(async () => {
+          if (!fmeta.relation) return;
+          const res = await sendBridge("CALL_KW", {
+            model: fmeta.relation,
+            method: "name_search",
+            args: [],
+            kwargs: { name: q.trim(), args: [], operator: "ilike", limit: 12 },
+          });
+          if (res?.ok && Array.isArray(res.result)) {
+            state.write.x2mOptions = res.result;
+            renderWriteEditorCard();
+            const newInp = shadow.getElementById("qd-x2m-search");
+            if (newInp) {
+              newInp.focus();
+              newInp.setSelectionRange(q.length, q.length);
+            }
+          }
+        }, 220);
+      });
+
+      container.querySelectorAll("[data-m2m-add]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = Number(btn.dataset.m2mAdd);
+          const name = btn.dataset.m2mName || `#${id}`;
+          if (!state.write.x2mDraftIds.includes(id)) {
+            state.write.x2mDraftIds = [...state.write.x2mDraftIds, id];
+          }
+          if (!state.write.x2mItems.some((it) => Number(it.id) === id)) {
+            state.write.x2mItems = [...state.write.x2mItems, { id, display_name: name }];
+          }
+          state.write.x2mSearch = "";
+          state.write.x2mOptions = [];
+          state.write.pendingValue = buildMany2ManyReplaceCommand(state.write.x2mDraftIds);
+          renderWriteEditorCard();
+          renderWriteStickyFooter();
+        });
+      });
+
       container.querySelector("#qd-json-inp")?.addEventListener("input", (e) => {
         try {
           state.write.pendingValue = JSON.parse(e.target.value);
@@ -2178,6 +2932,7 @@
         }
         updateWritePreviewOnly();
       });
+
       container.querySelectorAll("[data-cmd-tpl]").forEach((btn) => {
         btn.addEventListener("click", () => {
           try {
@@ -2337,7 +3092,7 @@
         <div class="qd-sticky-footer">
           <div id="qd-sticky-status" class="${state.status ? "" : "qd-hidden"}"></div>
           <div id="qd-method-footer-slot"></div>
-          ${shortcutLegendHtml(`<span class="qd-shortcut-item"><kbd class="qd-kbd">Ctrl+Enter</kbd> Run</span>`)}
+          ${shortcutLegendHtml(`<span class="qd-shortcut-item"><kbd class="qd-kbd">Ctrl+Enter</kbd> Run</span>`, true)}
         </div>
       </div>
     `;
@@ -2475,12 +3230,16 @@
     const mName = state.method.customName.trim();
     const previewStr = `${model}.${mName || "<method>"}(${JSON.stringify(ids)})`;
 
-    slot.innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:7px">
-        <div class="qd-preview">
+    const previewHtml = state.showRpcPreview
+      ? `<div class="qd-preview">
           <code title="${escapeHtml(previewStr)}">${escapeHtml(previewStr)}</code>
           <button id="qd-copy-method-preview" class="qd-btn qd-btn-sm qd-btn-ghost">Copy</button>
-        </div>
+        </div>`
+      : "";
+
+    slot.innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:7px">
+        ${previewHtml}
         <div class="qd-row">
           <button id="qd-method-run" class="qd-btn qd-btn-primary" style="flex:1" ${!mName || state.method.busy ? "disabled" : ""}>
             <span>${state.method.busy ? "Running..." : "Run Method"}</span>
@@ -3583,21 +4342,40 @@
   }
 
   // ==================== BOOTSTRAP & LISTENERS ====================
+  let detectInFlight = false;
+  let mountPromise = null;
+
+  async function ensureMounted(ctx) {
+    if (state.mounted) return true;
+    if (!mountPromise) {
+      mountPromise = mountUI(ctx).finally(() => {
+        mountPromise = null;
+      });
+    }
+    await mountPromise;
+    return state.mounted;
+  }
+
   async function tryDetectAndMount(allowRecovery = false) {
     if (state.mounted) return true;
-    const ctx = await sendBridge("DETECT_ODOO", { allowRecovery });
-    if (ctx && ctx.isOdoo) {
-      await mountUI(ctx);
-      return true;
+    if (detectInFlight && !allowRecovery) return false;
+    detectInFlight = true;
+    try {
+      const ctx = await sendBridge("DETECT_ODOO", { allowRecovery });
+      if (ctx && ctx.isOdoo) {
+        return await ensureMounted(ctx);
+      }
+      return false;
+    } finally {
+      detectInFlight = false;
     }
-    return false;
   }
 
   window.addEventListener(CTX_EVENT, async (ev) => {
     const ctx = ev?.detail;
     if (!ctx || !ctx.isOdoo) return;
     if (!state.mounted) {
-      await mountUI(ctx);
+      await ensureMounted(ctx);
       return;
     }
     const prevModel = getTargetModel();
@@ -3633,11 +4411,25 @@
     });
   } catch (_) {}
 
+  window.addEventListener("load", () => {
+    if (!state.mounted) tryDetectAndMount(false);
+  });
+
+  const bootRetryDelays = [400, 1200, 2500, 4500, 8000, 12000];
+  function scheduleBootRetries(idx = 0) {
+    if (state.mounted || idx >= bootRetryDelays.length) return;
+    setTimeout(async () => {
+      if (state.mounted) return;
+      const ok = await tryDetectAndMount(false);
+      if (!ok && !state.mounted) {
+        scheduleBootRetries(idx + 1);
+      }
+    }, bootRetryDelays[idx]);
+  }
+
   tryDetectAndMount(false).then((ok) => {
-    if (!ok) {
-      setTimeout(() => {
-        tryDetectAndMount(false);
-      }, 950);
+    if (!ok && !state.mounted) {
+      scheduleBootRetries(0);
     }
   });
 })();

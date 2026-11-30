@@ -1167,3 +1167,105 @@
   color: var(--qd-text);
   white-space: nowrap;
 }
+
+/* One2Many / Many2Many Visual Editor & Drill-Down Breadcrumb */
+.qd-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.qd-x2m-list {
+  max-height: 150px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.qd-x2m-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.qd-x2m-list::-webkit-scrollbar-thumb {
+  background: var(--qd-scrollbar);
+  border-radius: 999px;
+}
+
+.qd-x2m-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--qd-bg);
+  border: 1px solid var(--qd-border);
+  font-size: 12px;
+}
+
+.qd-x2m-row.marked-del {
+  opacity: 0.6;
+  text-decoration: line-through;
+  border-color: var(--qd-err-bd);
+}
+
+.qd-x2m-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.qd-x2m-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--qd-text);
+}
+
+/* One2Many Inline Create Builder */
+.qd-o2m-create-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--qd-bg);
+  border: 1px solid var(--qd-border-strong);
+}
+
+.qd-o2m-create-list {
+  max-height: 195px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-right: 2px;
+}
+
+.qd-o2m-create-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.qd-o2m-create-list::-webkit-scrollbar-thumb {
+  background: var(--qd-scrollbar);
+  border-radius: 999px;
+}
+
+.qd-o2m-create-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.qd-o2m-create-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
