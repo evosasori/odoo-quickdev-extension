@@ -10,6 +10,7 @@
   const REQ_EVENT = "odoo-qd:request";
   const RES_EVENT = "odoo-qd:response";
   const CTX_EVENT = "odoo-qd:context-changed";
+  const PICK_EVENT = "odoo-qd:element-picked";
 
   const STORAGE_KEYS = {
     FAVORITES: "qd_favorites",
@@ -109,6 +110,7 @@
   ]);
 
   const ICONS = {
+    picker: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3H3v2M9 3h2M15 3h2M21 3h-2M21 9v2M3 9v2M3 15v2M5 21H3v-2M9 21h2"/><path d="m12 12 9 3.5-3.8 1.7-1.7 3.8L12 12Z"/></svg>`,
     sun: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
     moon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`,
     bug: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 2 1.88 1.88M14.12 3.88 16 2M9 7.13v-1a3.003 3.003 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9M6.53 9C4.6 8.8 3 7.1 3 5M6 13H2M3 21c0-2.1 1.7-3.9 3.8-4M20.97 5c0 2.1-1.6 3.8-3.5 4M22 13h-4M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg>`,
@@ -339,6 +341,7 @@
     copiedFlash: false,
     editingCtx: false,
     showRpcPreview: false,
+    pickerActive: false,
     theme: "dark", // 'dark' | 'light'
     panelMode: "dock", // 'dock' | 'float'
     panelWidth: 440,
@@ -1293,6 +1296,11 @@
       await refreshContext(false);
       await switchTab(state.activeTab, true);
     } else {
+      if (state.pickerActive) {
+        state.pickerActive = false;
+        renderHeaderControls();
+        sendBridge("STOP_PICKER");
+      }
       panelEl.classList.add("qd-hidden");
       syncDockPush();
       if (opts.hideFab) {
@@ -1363,6 +1371,7 @@
     const favCount = state.favorites.length;
 
     actions.innerHTML = `
+      <button id="qd-picker-toggle" class="qd-hdr-btn ${state.pickerActive ? "active" : ""}" title="Pilih field langsung dari halaman Odoo (Esc untuk batal)" aria-label="Pilih field dari halaman">${ICONS.picker}</button>
       <button id="qd-theme-toggle" class="qd-hdr-btn" title="Tema: ${nextThemeLabel}" aria-label="Ganti tema ke ${nextThemeLabel}">${themeIcon}</button>
       <button class="qd-hdr-btn ${state.openPopover === "debug" || dbgMode !== "off" ? "active" : ""}" data-pop-btn="debug" title="Debug Mode (${escapeHtml(dbgMode)})" aria-label="Debug Mode">
         ${ICONS.bug}${dbgMode !== "off" ? `<span class="qd-hdr-dot"></span>` : ""}
@@ -1379,6 +1388,18 @@
       <span class="qd-header-divider"></span>
       <button id="qd-btn-close" class="qd-hdr-btn" title="Minimize ke Pill (Esc)" aria-label="Minimize ke Pill">${ICONS.close}</button>
     `;
+
+    actions.querySelector("#qd-picker-toggle").addEventListener("click", async () => {
+      state.pickerActive = !state.pickerActive;
+      renderHeaderControls();
+      if (state.pickerActive) {
+        await sendBridge("START_PICKER");
+        setStatus("info", "Picker aktif: arahkan ke field/kolom di form lalu klik (Esc untuk batal).");
+      } else {
+        await sendBridge("STOP_PICKER");
+        setStatus("info", "Picker dibatalkan.");
+      }
+    });
 
     actions.querySelector("#qd-theme-toggle").addEventListener("click", async () => {
       state.theme = state.theme === "dark" ? "light" : "dark";
@@ -1664,7 +1685,7 @@
   }
 
   // ==================== TAB 1: WRITE ====================
-  async function drillDownToRelated(relModel, targetIds) {
+  async function drillDownToRelated(relModel, targetIds, viaField = "") {
     const cleanIds = (targetIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     if (!relModel || !cleanIds.length) return;
     state.targetStack.push({
@@ -1672,7 +1693,7 @@
       ids: getTargetIds(),
       prevOverrideModel: state.overrideModel,
       prevOverrideIds: state.overrideIds,
-      field: state.write.selectedField || "",
+      field: viaField || state.write.selectedField || "",
     });
     state.overrideModel = relModel === state.ctx.model ? "" : relModel;
     state.overrideIds = cleanIds;
@@ -4370,6 +4391,57 @@
       detectInFlight = false;
     }
   }
+
+  window.addEventListener(PICK_EVENT, async (ev) => {
+    const detail = ev?.detail;
+    if (!detail || !state.mounted) return;
+    state.pickerActive = false;
+    renderHeaderControls();
+
+    if (detail.cancelled) {
+      setStatus("info", "Picker dibatalkan.");
+      return;
+    }
+
+    if (!state.open) {
+      await togglePanel(true);
+    }
+
+    if (detail.kind === "line_field") {
+      await drillDownToRelated(detail.model, [detail.resId], detail.parentField || "");
+      await selectWriteField(detail.field);
+      setStatus("ok", `Dipilih dari form: ${detail.model} #${detail.resId}.${detail.field}`);
+      return;
+    }
+
+    if (detail.kind === "field") {
+      const matchesRoot =
+        detail.model === state.ctx.model &&
+        (!detail.resId || detail.resId === state.ctx.resId);
+      if (matchesRoot) {
+        state.overrideModel = "";
+        state.overrideIds = null;
+        state.targetStack = [];
+      } else {
+        state.overrideModel = detail.model === state.ctx.model ? "" : detail.model;
+        state.overrideIds = detail.resId ? [detail.resId] : null;
+        state.targetStack = [];
+      }
+      renderContextStrip();
+      renderFabLabel();
+      await loadFields(detail.model);
+      await switchTab("write");
+      await selectWriteField(detail.field);
+      setStatus("ok", `Dipilih dari halaman: ${detail.model}.${detail.field}`);
+      return;
+    }
+
+    if (detail.kind === "method") {
+      state.method.customName = detail.method || "";
+      await switchTab("method");
+      setStatus("ok", `Method dipilih: ${detail.method}()`);
+    }
+  });
 
   window.addEventListener(CTX_EVENT, async (ev) => {
     const ctx = ev?.detail;

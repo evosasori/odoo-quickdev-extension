@@ -10,6 +10,7 @@
   const REQ_EVENT = "odoo-qd:request";
   const RES_EVENT = "odoo-qd:response";
   const CTX_EVENT = "odoo-qd:context-changed";
+  const PICK_EVENT = "odoo-qd:element-picked";
 
   let cachedVersionInfo = null;
   let cachedSessionInfo = null;
@@ -544,6 +545,268 @@
     return { ok: true };
   }
 
+  // ==================== VISUAL ELEMENT / FIELD PICKER ====================
+  let pickerState = null;
+
+  function resolveOdooElement(targetEl) {
+    if (!targetEl || typeof targetEl.closest !== "function") return null;
+    if (targetEl.closest("#odoo-quickdev-host, #odoo-qd-picker-overlay, #odoo-qd-picker-tip")) {
+      return null;
+    }
+
+    const ctx = buildContextSync();
+    if (!ctx.isOdoo) return null;
+    const active = pickBestController(getRoot());
+    const modelRoot = active?.comp?.model?.root || null;
+
+    // 1. Inside one2many / x2many table row cell
+    const x2mWrap = targetEl.closest(".o_field_one2many[name], .o_field_x2many[name]");
+    if (x2mWrap) {
+      const parentField = (x2mWrap.getAttribute("name") || "").trim();
+      const row = targetEl.closest("tr.o_data_row");
+      const cell = targetEl.closest("td[name], td[data-name], .o_field_widget[name]");
+      const cellField =
+        (cell?.getAttribute("name") || cell?.getAttribute("data-name") || "").trim();
+
+      if (row && cell && cell !== x2mWrap && cellField && cellField !== parentField) {
+        const x2mList = modelRoot?.data?.[parentField] || null;
+        const childModel =
+          (typeof x2mList?.resModel === "string" && x2mList.resModel) ||
+          modelRoot?.fields?.[parentField]?.relation ||
+          "";
+        const records = Array.isArray(x2mList?.records) ? x2mList.records : [];
+        let rec = null;
+        const rowDataId = row.dataset?.id;
+        if (rowDataId) {
+          rec = records.find((r) => r?.id === rowDataId) || null;
+        }
+        if (!rec && records.length) {
+          const tbody = row.closest("tbody");
+          const rows = tbody ? Array.from(tbody.querySelectorAll("tr.o_data_row")) : [];
+          const idx = rows.indexOf(row);
+          if (idx >= 0 && records[idx]) rec = records[idx];
+        }
+        const childResId = Number(rec?.resId);
+        if (childModel && Number.isInteger(childResId) && childResId > 0) {
+          return {
+            kind: "line_field",
+            model: childModel,
+            resId: childResId,
+            field: cellField,
+            parentField,
+            el: cell,
+          };
+        }
+      }
+
+      if (parentField && ctx.model) {
+        return {
+          kind: "field",
+          model: ctx.model,
+          resId: ctx.resId || null,
+          field: parentField,
+          el: x2mWrap,
+        };
+      }
+    }
+
+    // 2. Standard Form field widget or label
+    let fw = targetEl.closest(".o_field_widget[name]");
+    if (!fw) {
+      const lbl = targetEl.closest("label.o_form_label, .o_wrap_label");
+      const forId = lbl?.getAttribute?.("for");
+      if (forId) {
+        fw = document.getElementById(forId)?.closest?.(".o_field_widget[name]") || null;
+      }
+      if (!fw) {
+        const wrapField = targetEl.closest(".o_wrap_field");
+        fw = wrapField?.querySelector?.(".o_field_widget[name]") || null;
+      }
+    }
+    if (fw && ctx.model) {
+      const fieldName = (fw.getAttribute("name") || "").trim();
+      if (fieldName) {
+        return {
+          kind: "field",
+          model: ctx.model,
+          resId: ctx.resId || null,
+          field: fieldName,
+          el: fw,
+        };
+      }
+    }
+
+    // 3. Form object button
+    const objBtn = targetEl.closest('button[type="object"][name], button[name][type="object"]');
+    if (objBtn && ctx.model) {
+      const methodName = (objBtn.getAttribute("name") || "").trim();
+      if (methodName) {
+        return {
+          kind: "method",
+          model: ctx.model,
+          resId: ctx.resId || null,
+          method: methodName,
+          label: cleanButtonLabel(objBtn, methodName),
+          el: objBtn,
+        };
+      }
+    }
+
+    // 4. Main List View row cell
+    const listRow = targetEl.closest(".o_list_view tr.o_data_row");
+    if (listRow && !listRow.closest(".o_field_one2many, .o_field_x2many") && ctx.model) {
+      const cell = targetEl.closest("td[name], td[data-name]");
+      const fieldName = (cell?.getAttribute("name") || cell?.getAttribute("data-name") || "").trim();
+      if (fieldName) {
+        const records = Array.isArray(modelRoot?.records) ? modelRoot.records : [];
+        let rec = null;
+        const rowDataId = listRow.dataset?.id;
+        if (rowDataId) {
+          rec = records.find((r) => r?.id === rowDataId) || null;
+        }
+        if (!rec && records.length) {
+          const tbody = listRow.closest("tbody");
+          const rows = tbody ? Array.from(tbody.querySelectorAll("tr.o_data_row")) : [];
+          const idx = rows.indexOf(listRow);
+          if (idx >= 0 && records[idx]) rec = records[idx];
+        }
+        const rowResId = Number(rec?.resId);
+        return {
+          kind: "field",
+          model: ctx.model,
+          resId: Number.isInteger(rowResId) && rowResId > 0 ? rowResId : ctx.resId || null,
+          field: fieldName,
+          el: cell,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  function formatPickerLabel(info) {
+    if (!info) return "";
+    if (info.kind === "line_field") {
+      return `${info.model} #${info.resId} . ${info.field} (via ${info.parentField})`;
+    }
+    if (info.kind === "method") {
+      return `Method: ${info.method} (${info.label})`;
+    }
+    return info.resId
+      ? `${info.model} #${info.resId} . ${info.field}`
+      : `${info.model} . ${info.field}`;
+  }
+
+  function stopElementPicker(cancelled = false) {
+    if (!pickerState) return;
+    const st = pickerState;
+    pickerState = null;
+
+    document.removeEventListener("mousemove", st.onMove, true);
+    document.removeEventListener("mousedown", st.onBlock, true);
+    document.removeEventListener("pointerdown", st.onBlock, true);
+    document.removeEventListener("click", st.onClick, true);
+    document.removeEventListener("keydown", st.onKeyDown, true);
+
+    st.overlay?.remove?.();
+    st.tip?.remove?.();
+    if (document.documentElement?.style) {
+      document.documentElement.style.cursor = "";
+    }
+
+    if (cancelled) {
+      window.dispatchEvent(new CustomEvent(PICK_EVENT, { detail: { cancelled: true } }));
+    }
+  }
+
+  function startElementPicker() {
+    stopElementPicker(false);
+
+    const overlay = document.createElement("div");
+    overlay.id = "odoo-qd-picker-overlay";
+    overlay.style.cssText =
+      "position:fixed;z-index:2147483638;pointer-events:none;border:2px solid #2563eb;background:rgba(37,99,235,0.10);border-radius:4px;display:none;box-sizing:border-box;";
+
+    const tip = document.createElement("div");
+    tip.id = "odoo-qd-picker-tip";
+    tip.style.cssText =
+      "position:fixed;z-index:2147483639;pointer-events:none;background:#18181b;color:#fafafa;border:1px solid #3f3f46;border-radius:5px;padding:3px 8px;font:600 11.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.4);display:none;";
+
+    const hostRoot = document.documentElement || document.body;
+    hostRoot?.appendChild?.(overlay);
+    hostRoot?.appendChild?.(tip);
+    if (document.documentElement?.style) {
+      document.documentElement.style.cursor = "crosshair";
+    }
+
+    let lastResolved = null;
+
+    const updateHighlight = (target) => {
+      const info = resolveOdooElement(target);
+      lastResolved = info;
+      if (!info || !info.el || typeof info.el.getBoundingClientRect !== "function") {
+        overlay.style.display = "none";
+        tip.style.display = "none";
+        return;
+      }
+      const rect = info.el.getBoundingClientRect();
+      overlay.style.display = "block";
+      overlay.style.left = `${Math.max(0, rect.left - 2)}px`;
+      overlay.style.top = `${Math.max(0, rect.top - 2)}px`;
+      overlay.style.width = `${Math.max(4, rect.width + 4)}px`;
+      overlay.style.height = `${Math.max(4, rect.height + 4)}px`;
+
+      tip.textContent = formatPickerLabel(info);
+      tip.style.display = "block";
+      const tipTop = rect.top >= 28 ? rect.top - 26 : Math.min(window.innerHeight - 26, rect.bottom + 6);
+      const tipLeft = Math.max(6, Math.min(window.innerWidth - 320, rect.left));
+      tip.style.top = `${tipTop}px`;
+      tip.style.left = `${tipLeft}px`;
+    };
+
+    const isInsidePanel = (t) => Boolean(t?.closest?.("#odoo-quickdev-host"));
+
+    const onMove = (e) => {
+      updateHighlight(e.target);
+    };
+
+    const onBlock = (e) => {
+      if (isInsidePanel(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+    };
+
+    const onClick = (e) => {
+      if (isInsidePanel(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      const info = resolveOdooElement(e.target) || lastResolved;
+      if (!info) return;
+      const { el, ...payload } = info;
+      stopElementPicker(false);
+      window.dispatchEvent(new CustomEvent(PICK_EVENT, { detail: payload }));
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        stopElementPicker(true);
+      }
+    };
+
+    pickerState = { overlay, tip, onMove, onBlock, onClick, onKeyDown };
+
+    document.addEventListener("mousemove", onMove, true);
+    document.addEventListener("mousedown", onBlock, true);
+    document.addEventListener("pointerdown", onBlock, true);
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("keydown", onKeyDown, true);
+  }
+
   async function handleRequest(detail) {
     const { action, payload = {} } = detail || {};
     switch (action) {
@@ -578,6 +841,12 @@
         return await openRecord(payload);
       case "SET_DEBUG":
         return setDebug(payload);
+      case "START_PICKER":
+        startElementPicker();
+        return { ok: true };
+      case "STOP_PICKER":
+        stopElementPicker(false);
+        return { ok: true };
       default:
         return { ok: false, error: `Unknown bridge action: ${action}` };
     }
